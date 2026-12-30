@@ -420,7 +420,7 @@ jobs:
     with:
       title: 'Affix.pm CI Matrix'
 END
-            'workflows/delete_logs.yml' => <<'END',
+            'workflows/delete_logs.yml' => <<'END'
 name: Delete old workflow runs
 on:
   workflow_dispatch:

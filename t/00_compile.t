@@ -167,7 +167,7 @@ subtest live => sub {
             version     => 'v1.2.3',
             description => 'Existing Description',
             license     => ['artistic_2'],
-            author      => ['Me <me@example.com>'],
+            author      => ['Me <me@example.com>']
         };
         require JSON::PP;
         $dist_dir->child('META.json')->spew( JSON::PP->new->pretty->encode($meta) );

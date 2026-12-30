@@ -369,7 +369,7 @@ class App::mii v1.0.0 {
 use v5.40;
 use lib 'builder';
 use ${dist}::Builder;
-${dist}::Builder->new->Build_PL();
+${dist}::Builder->new->Build_PL(\\\@ARGV);
 END
         }
         else {
@@ -393,154 +393,166 @@ END
 use v5.40;
 use feature 'class';
 no warnings 'experimental::class';
-class    #
+class
     {{dist}}::Builder {
     use CPAN::Meta;
+    use ExtUtils::Config 0.003;
+    use ExtUtils::Helpers 0.020 qw[make_executable split_like_shell man1_pagename man3_pagename detildefy];
     use ExtUtils::Install qw[pm_to_blib install];
     use ExtUtils::InstallPaths 0.002;
-    use File::Basename        qw[basename dirname];
-    use File::Find            ();
+    use File::Basename        qw[dirname];
     use File::Path            qw[mkpath rmtree];
-    use File::Spec::Functions qw[catfile catdir rel2abs abs2rel splitdir curdir];
+    use File::Spec::Functions qw[catfile catdir rel2abs abs2rel];
+    use Getopt::Long 2.36     qw[GetOptionsFromArray];
     use JSON::PP 2            qw[encode_json decode_json];
 
     # Not in CORE
     use Path::Tiny qw[path];
-    use ExtUtils::Helpers 0.028 qw[make_executable split_like_shell detildefy];
-    #
-    field $action : param //= 'build';
-    field $meta : reader = CPAN::Meta->load_file('META.json');
 
-    # Params to Build script
-    field $install_base : param  //= '';
-    field $installdirs : param   //= '';
-    field $uninst : param        //= 0;    # Make more sense to have a ./Build uninstall command but...
-    field $install_paths : param //= ExtUtils::InstallPaths->new( dist_name => $meta->name );
-    field $verbose : param       //= 0;
-    field $dry_run : param       //= 0;
-    field $pureperl : param      //= 0;
-    field $jobs : param          //= 1;
-    field $destdir : param       //= '';
-    field $prefix : param        //= '';
-    #
-    ADJUST {
-        -e 'META.json' or die "No META information provided\n";
+    my @options = qw[
+        install_base=s install_path=s% installdirs=s destdir=s prefix=s
+        config=s% uninst:1 verbose:1 dry_run:1 create_packlist=i jobs=i
+    ];
+
+    sub get_meta {
+        my ($metafile) = grep { -e $_ } qw[META.json META.yml]
+            or die "No META information provided\n";
+        return CPAN::Meta->load_file($metafile);
     }
-    method write_file( $filename, $content ) { path($filename)->spew_raw($content) or die "Could not open $filename: $!\n" }
-    method read_file ($filename)             { path($filename)->slurp_utf8          or die "Could not open $filename: $!\n" }
+    sub contains_pod {
+        my ($file) = @_;
+        return unless -T $file;
+        return path($file)->slurp_raw =~ /^\=(?:head|pod|item)/m;
+    }
+    sub manify {
+        my ( $input_file, $output_file, $section, $opts ) = @_;
+        return if -e $output_file && -M $input_file <= -M $output_file;
+        my $dirname = dirname($output_file);
+        mkpath( $dirname, $opts->{verbose} ) if not -d $dirname;
+        require Pod::Man;
+        Pod::Man->new( section => $section )->parse_from_file( $input_file, $output_file );
+        print "Manifying $output_file\n" if $opts->{verbose} && $opts->{verbose} > 0;
+        return;
+    }
+    sub find ( $pattern, $base ) {
+        return unless -d $base;
+        my $blah = path($base)->visit(
+            sub ( $p, $state ) {
+                $state->{"$p"} = "$p" if -f $p && "$p" =~ $pattern;
+            },
+            { recurse => 1 }
+        );
+        return values %$blah;
+    }
 
-   method step_build() {
-        for my $pl_file ( find( qr/\.PL$/, 'lib' ) ) {
+    field $meta : reader = get_meta();
+
+    method write_file( $filename, $content ) { path($filename)->spew_raw($content) }
+    method read_file ($filename)             { path($filename)->slurp_raw }
+
+    method get_arguments (@sources) {
+        my %opt;
+        GetOptionsFromArray( $_, \%opt, @options ) or die "Could not parse arguments\n" for @sources;
+        $_ = detildefy($_) for grep { defined } @opt{qw[install_base destdir prefix]}, values %{ $opt{install_path} // {} };
+        $opt{config}        = ExtUtils::Config->new( $opt{config} );
+        $opt{meta}          = $meta;
+        $opt{install_paths} = ExtUtils::InstallPaths->new( %opt, dist_name => $meta->name );
+        return %opt;
+    }
+
+    method step_build (%opt) {
+        for my $pl_file ( find(qr/\.PL$/, 'lib') ) {
             ( my $pm = $pl_file ) =~ s/\.PL$//;
-            system $^X, $pl_file->stringify, $pm and die "$pl_file returned $?\n";
+            system $^X, $pl_file, $pm and die "$pl_file returned $?\n";
         }
 
         my %modules       = map { $_ => catfile( 'blib', $_ ) } find( qr/\.pm$/,  'lib' );
         my %docs          = map { $_ => catfile( 'blib', $_ ) } find( qr/\.pod$/, 'lib' );
         my %scripts       = map { $_ => catfile( 'blib', $_ ) } find( qr/(?:)/,   'script' );
         my %sdocs         = map { $_ => delete $scripts{$_} } grep {/.pod$/} keys %scripts;
-        pm_to_blib( { %modules, %docs, %sdocs }, catdir(qw[blib lib auto]) );
-
-        #
-        mkpath( catdir(qw[blib script]), $verbose );
-        for my $src (keys %scripts) {
-            my $dest = $scripts{$src};
-            my $content = path($src)->slurp_raw;
-            $content =~ s{^#!.*perl.*}{#!$^X};
-            path($dest)->spew_raw($content);
-            make_executable($dest);
-        }
-
-        #
-        my %dist_shared   = map { $_ => catfile( qw[blib lib auto share dist],   $meta->name, abs2rel( $_, 'share' ) ) } find( qr/(?:)/, 'share' );
+        my %dist_shared   = map { $_ => catfile( qw[blib lib auto share dist],   $opt{meta}->name, abs2rel( $_, 'share' ) ) } find( qr/(?:)/, 'share' );
         my %module_shared = map { $_ => catfile( qw[blib lib auto share module], abs2rel( $_, 'module-share' ) ) } find( qr/(?:)/, 'module-share' );
-        pm_to_blib( { %dist_shared, %module_shared }, catdir(qw[blib lib auto]) );
-        mkpath( catdir(qw[blib arch]), $verbose );
-        0;
-    }
-    method step_clean() { rmtree( $_, $verbose ) for qw[blib temp]; 0 }
+        pm_to_blib( { %modules, %docs, %scripts, %dist_shared, %module_shared }, catdir(qw[blib lib auto]) );
 
-    method step_install() {
-        $self->step_build() unless -d 'blib';
-        install(
-            [   from_to           => $install_paths->install_map,
-                verbose           => $verbose,
-                dry_run           => $dry_run,
-                uninstall_shadows => $uninst,
-                skip              => undef,
-                always_copy       => 1
-            ]
-        );
-        0;
-    }
-    method step_realclean () { rmtree( $_, $verbose ) for qw[blib temp Build _build_params MYMETA.yml MYMETA.json]; 0 }
+        # Point copied scripts at the perl that built them (before pl2bat on Windows)
+        for my $dest ( values %scripts ) {
+            my $content = path($dest)->slurp_raw;
+            next unless $content =~ s{\A#![^\n]*\bperl[^\n]*}{#!$^X};
+            path($dest)->spew_raw($content);
+        }
+        make_executable($_) for values %scripts;
+        mkpath( catdir(qw[blib arch]), $opt{verbose} );
 
-    method step_test() {
-        $self->step_build() unless -d 'blib';
+        if ( $opt{install_paths}->install_destination('bindoc') && $opt{install_paths}->is_default_installable('bindoc') ) {
+            my $section = $opt{config}->get('man1ext');
+            for my $input ( keys %scripts, keys %sdocs ) {
+                next unless contains_pod($input);
+                manify( $input, catfile( 'blib', 'bindoc', man1_pagename($input) ), $section, \%opt );
+            }
+        }
+        if ( $opt{install_paths}->install_destination('libdoc') && $opt{install_paths}->is_default_installable('libdoc') ) {
+            my $section = $opt{config}->get('man3ext');
+            for my $input ( keys %modules, keys %docs ) {
+                next unless contains_pod($input);
+                manify( $input, catfile( 'blib', 'libdoc', man3_pagename($input) ), $section, \%opt );
+            }
+        }
+        return 0;
+    }
+
+    method step_clean (%opt)     { rmtree( 'blib', $opt{verbose} ); return 0 }
+    method step_realclean (%opt) { rmtree( $_, $opt{verbose} ) for qw[blib Build Build.bat _build_params MYMETA.yml MYMETA.json]; return 0 }
+
+    method step_install (%opt) {
+        $self->step_build(%opt) unless -d 'blib';
+        install( $opt{install_paths}->install_map, @opt{qw[verbose dry_run uninst]} );
+        return 0;
+    }
+
+    method step_test (%opt) {
+        $self->step_build(%opt) unless -d 'blib';
         require TAP::Harness::Env;
-        require Config;
         my @libs = map { rel2abs( catdir( 'blib', $_ ) ) } qw[arch lib];
-        local $ENV{PERL5LIB} = join( $Config::Config{path_sep}, @libs, ( defined $ENV{PERL5LIB} ? $ENV{PERL5LIB} : () ) );
         my %test_args = (
-            ( verbosity => $verbose ),
-            ( jobs  => $jobs ),
+            ( exists $opt{verbose} ? ( verbosity => $opt{verbose} ) : () ),
+            ( exists $opt{jobs}    ? ( jobs      => $opt{jobs} )    : () ),
             ( color => -t STDOUT ),
             lib => [ @libs ],
         );
-        TAP::Harness::Env->create( \%test_args )->runtests( sort map { $_->stringify } find( qr/\.t$/, 't' ) )->has_errors;
+        return TAP::Harness::Env->create( \%test_args )->runtests( sort +find( qr/\.t$/, 't' ) )->has_errors;
     }
 
-    method get_arguments (@sources) {
-        $_ = detildefy($_) for grep {defined} $install_base, $destdir, $prefix, values %{$install_paths};
-        $install_paths = ExtUtils::InstallPaths->new( dist_name => $meta->name );
-        return;
+    method Build ( $args = [] ) {
+        my $action = @$args && $args->[0] =~ /\A\w+\z/ ? shift @$args : 'build';
+        my $method = $self->can( "step_$action" ) or die "No such action '$action'\n";
+        my ( $env, $bargv ) = @{ decode_json( $self->read_file('_build_params') ) };
+        my %opt = $self->get_arguments( $env, $bargv, $args );
+        exit $method->( $self, %opt );
     }
 
-    method Build(@args) {
-        my $method = $self->can( 'step_' . $action );
-        $method // die "No such action '$action'\n";
-        exit $method->($self);
-    }
-
-    method Build_PL() {
-        say sprintf 'Creating new Build script for %s %s', $meta->name, $meta->version;
-        $self->write_file( 'Build', sprintf <<'', $^X, __PACKAGE__, __PACKAGE__ );
-#!%s
+    method Build_PL ( $bargv = [] ) {
+        printf "Creating new 'Build' script for '%s' version '%s'\n", $meta->name, $meta->version;
+        $self->write_file( 'Build', sprintf <<'', __PACKAGE__, __PACKAGE__ );
+#!perl
 use lib 'builder';
 use %s;
-use Getopt::Long qw[GetOptionsFromArray];
-my %%opts = ( @ARGV && $ARGV[0] =~ /\A\w+\z/ ? ( action => shift @ARGV ) : () );
-GetOptionsFromArray \@ARGV, \%%opts, qw[install_base=s install_path=s%% installdirs=s destdir=s prefix=s config=s%% uninst:1 verbose:1 dry_run:1 jobs=i];
-%s->new(%%opts)->Build();
+%s->new->Build(\@ARGV);
 
         make_executable('Build');
         my @env = defined $ENV{PERL_MB_OPT} ? split_like_shell( $ENV{PERL_MB_OPT} ) : ();
-        $self->write_file( '_build_params', encode_json( [ \@env, \@ARGV ] ) );
+        $self->write_file( '_build_params', encode_json( [ \@env, $bargv ] ) );
+        my %mymeta = ( %{ $meta->as_struct }, dynamic_config => 0 );
         if ( my $dynamic = $meta->custom('x_dynamic_prereqs') ) {
-            my %meta = ( %{ $meta->as_struct }, dynamic_config => 0 );
-            $self->get_arguments( \@env, \@ARGV );
+            my %opt = $self->get_arguments( \@env, $bargv );
             require CPAN::Requirements::Dynamic;
-            my $dynamic_parser = CPAN::Requirements::Dynamic->new();
-            my $prereq         = $dynamic_parser->evaluate($dynamic);
-            $meta{prereqs} = $meta->effective_prereqs->with_merged_prereqs($prereq)->as_string_hash;
-            $meta = CPAN::Meta->new( \%meta );
+            my $prereq = CPAN::Requirements::Dynamic->new( %opt )->evaluate($dynamic);
+            $mymeta{prereqs} = $meta->effective_prereqs->with_merged_prereqs($prereq)->as_string_hash;
         }
-        $meta->save(@$_) for ['MYMETA.json'];
+        my $mymeta = CPAN::Meta->new( \%mymeta );
+        $mymeta->save('MYMETA.json');
+        $mymeta->save( 'MYMETA.yml', { version => 1.4 } );
     }
-
-    sub find ( $pattern, $base ) {
-        $base = path($base) unless builtin::blessed $base;
-        my $blah = $base->visit(
-            sub ( $path, $state ) {
-                $state->{$path} = $path if -f $path && $path =~ $pattern;
-
-                #~ return \0 if keys %$state == 10;
-            },
-            { recurse => 1 }
-        );
-        values %$blah;
-    }
-    };
+}
 1;
 END
 

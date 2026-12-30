@@ -23,7 +23,7 @@ subtest 'x_private' => sub {
     $dir->child('lib')->mkpath;
     $dir->child('lib/Foo.pm')->spew("package Foo; 1;");
     $dir->child('Changes.md')->spew("# Changelog\n\n## [Unreleased]\n\n- Initial\n");
-    my $meta = { name => 'Foo', version => '0.01', abstract => 'test', author => ['Me'], license => ['perl_5'], x_private => 1, };
+    my $meta = { name => 'Foo', version => '0.01', abstract => 'test', author => ['Me'], license => ['perl_5'], x_private => 1 };
     $dir->child('META.json')->spew( encode_json($meta) );
 
     # We need to be in a git repo for release to work
@@ -45,7 +45,7 @@ subtest 'x_no_upload' => sub {
     $dir->child('lib')->mkpath;
     $dir->child('lib/Foo.pm')->spew("package Foo; 1;");
     $dir->child('Changes.md')->spew("# Changelog\n\n## [Unreleased]\n\n- Initial\n");
-    my $meta = { name => 'Foo', version => '0.01', abstract => 'test', author => ['Me'], license => ['perl_5'], x_no_upload => 1, };
+    my $meta = { name => 'Foo', version => '0.01', abstract => 'test', author => ['Me'], license => ['perl_5'], x_no_upload => 1 };
     $dir->child('META.json')->spew( encode_json($meta) );
     system("git init $dir");
     {
