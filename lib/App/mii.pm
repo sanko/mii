@@ -34,6 +34,15 @@ class App::mii v1.0.0 {
     field $trial : reader //= 0;
     #
     field @plugins;
+    my %v1_to_v2_license = (
+        apache      => 'apache_2_0',
+        artistic    => 'artistic_2',
+        gpl         => 'gpl_2',
+        lgpl        => 'lgpl_3_0',
+        mozilla     => 'mozilla_1_1',
+        perl        => 'perl_5',
+        restrictive => 'restricted'
+    );
     #
     method abstract( $v    //= () ) { $config->{abstract}    = $v if defined $v; $config->{abstract}; }
     method description( $v //= () ) { $config->{description} = $v if defined $v; $config->{description} }
@@ -51,18 +60,35 @@ class App::mii v1.0.0 {
         $config->{name};
     }
     method distribution () { $config->{name} =~ s[-][::]gr }
-    method author ()       { $config->{author} //= [ $self->whoami ] }
+
+    method author ( $v //= () ) {
+        $config->{author} = [ ref $v eq 'ARRAY' ? @$v : $v ] if defined $v;
+        $config->{author} //= [ $self->whoami ];
+    }
 
     method license ( $v //= () ) {
         if ( defined $v && ref $v eq 'ARRAY' ) {
             $config->{license} = $v;
         }
+        my $year = $self->license_year;
         map {
-            my ($pkg) = Software::LicenseUtils->guess_license_from_meta_key( $_, 2 );
-            defined $pkg ? $pkg->new( { holder => _list_and( @{ $self->author } ) } ) :
-                $self->log( 'Software::License has no knowledge of "%s"', $_ ) &&
-                ()
+            my $key = $v1_to_v2_license{$_} // $_;
+            $key eq 'unknown' ? () : do {
+                my ($pkg) = Software::LicenseUtils->guess_license_from_meta_key( $key, 2 );
+                defined $pkg ?
+                    $pkg->new( { holder => _list_and( @{ $self->author } ), ( defined $year && length $year ? ( year => $year ) : () ) } ) :
+                    $self->log( 'Software::License has no knowledge of "%s"', $key ) && ();
+            }
         } @{ $config->{license} // [] };
+    }
+
+    method license_year () {
+        my $license = $path->child('LICENSE');
+        return () unless $license->is_file;
+        for my $line ( split /\R/, $license->slurp_raw ) {
+            return $1 if $line =~ m[Copyright \(c\)\s+([0-9][0-9,\-\s]*?)\s+by\b];
+        }
+        return ();
     }
     #
     method log ( $msg, @etc ) { say @etc ? sprintf $msg, @etc : $msg; }
@@ -71,7 +97,7 @@ class App::mii v1.0.0 {
         $msg .= '> ';
         print @etc ? sprintf $msg, @etc : $msg;
         my $ret = <STDIN>;
-        chomp $ret;
+        chomp $ret if defined $ret;
         length $ret ? $ret : ();
     }
 
@@ -95,7 +121,6 @@ class App::mii v1.0.0 {
     }
 
     method gather_files( $release //= 0 ) {    # And spew MANIFEST
-        my ($msg) = $self->git( 'ls-files', '--recurse-submodules' );
 
         # Generate artifacts that must exist before we list files
         $self->spew_meta;
@@ -103,6 +128,9 @@ class App::mii v1.0.0 {
         $self->spew_cpanfile;
         $self->spew_license;
         $self->spew_changes($release) if $release;
+        my ($tracked)   = $self->git( 'ls-files', '--recurse-submodules' );
+        my ($untracked) = $self->git( 'ls-files', '--others', '--exclude-standard' );
+        my $msg         = join "\n", grep {defined} $tracked, $untracked;
         my @ignore_pats = map {
             my $p = $_;
             $p = quotemeta($p);
@@ -130,10 +158,11 @@ class App::mii v1.0.0 {
     method generate_meta() {
         my $stable = !$self->version->is_alpha;
         my $status = $trial ? 'testing' : $stable ? 'stable' : 'unstable';
-        exit !$self->log( 'No modules found in ' . $path->child('lib') ) unless $path->child('lib')->children;
-        my $provides;
-        if ( $stable && $path->child('lib')->children ) {
-            my $lib = $path->child('lib');
+        my $lib    = $path->child('lib');
+        my @mods   = $lib->is_dir ? $lib->children : ();
+        $self->log( 'No modules found in ' . $lib ) unless @mods;
+        my $provides = {};
+        if ( $stable && @mods ) {
             $provides = Module::Metadata->provides( dir => $lib->canonpath, version => 2 );
 
             # Manually find classes that Module::Metadata might have missed (e.g. with attributes)
@@ -175,7 +204,8 @@ class App::mii v1.0.0 {
                 }
             }
         }
-        $_->{file} =~ s[\\+][/]g for values %$provides;
+        my @licenses     = $self->license;
+        my @license_keys = map { $v1_to_v2_license{$_} // $_ } @{ $config->{license} // ['unknown'] };
         my %prereqs;
 
         # First merge from cpanfile
@@ -204,7 +234,7 @@ class App::mii v1.0.0 {
             author         => $self->author,
             dynamic_config => $config->{dynamic_config} // 1,                                         # lies
             generated_by   => 'App::mii ' . $App::mii::VERSION,
-            license        => [ map { $_->meta_name } $self->license ],
+            license        => \@license_keys,
             'meta-spec'    => { version => 2, url => 'https://metacpan.org/pod/CPAN::Meta::Spec' },
             name           => $self->name,
             release_status => $status,
@@ -217,7 +247,7 @@ class App::mii v1.0.0 {
             ( defined $config->{optional_features} ? ( optional_features => $config->{optional_features} ) : () ),
             prereqs   => \%prereqs,
             provides  => $provides,    # blank unless stable
-            resources => { ( defined $config->{resources} ? %{ $config->{resources} } : () ), license => [ map { $_->url } $self->license ] },
+            resources => { ( defined $config->{resources} ? %{ $config->{resources} } : () ), license => [ map { $_->url } @licenses ] },
             #
             x_ignore => [
                 List::Util::uniq(
@@ -356,6 +386,7 @@ class App::mii v1.0.0 {
 
     method spew_license( $out //= $path->child('LICENSE') ) {
         $out = $path->child($out) unless builtin::blessed $out;
+        return $out if $out->exists && $out->size;
         $out->spew_raw( join( '-' x 20 . "\n", map { $_->fulltext } $self->license ) ) && return $out;
     }
 
@@ -645,6 +676,24 @@ ignore = **/ppport.h
 select = .github/**/*.{yaml,yml}
 END
 
+    method spew_clang_format( $out //= $path->child('.clang-format') ) {
+        $out = $path->child($out) unless builtin::blessed $out;
+        $out->spew_raw(<<'END') && return $out; }
+---
+Language: Cpp
+BasedOnStyle: LLVM
+IndentWidth: 4
+UseTab: Never
+ColumnLimit: 100
+BreakBeforeBraces: Attach
+PointerAlignment: Right
+SpaceBeforeParens: ControlStatements
+AllowShortFunctionsOnASingleLine: Empty
+SortIncludes: CaseSensitive
+ReflowComments: false
+...
+END
+
     method spew_compile_t( $out //= $path->child( 't', '000_compile.t' ) ) {
         $out = $path->child($out) unless builtin::blessed $out;
         return $out if $out->exists;
@@ -675,11 +724,15 @@ END
             my @licenses = $self->license;
             if ( scalar @licenses > 1 ) {
                 $license = "This distribution is covered by the following licenses:\n\n=over\n\n";
-                $license .= "=item\n\n" . $_->name . "\n\n" . $_->notice for @licenses;
-                $license = "=back\n\n";
+                for my $l (@licenses) {
+                    my $notice = $l->notice;
+                    $notice =~ s[\s+\z][\n\n];
+                    $license .= "=item *\n\n" . $l->name . "\n\n" . $notice;
+                }
+                $license .= "=back\n\n";
             }
             else {
-                $license = $licenses[0]->notice;
+                $license = @licenses ? $licenses[0]->notice : 'Unknown';
             }
 
             # fix email
@@ -792,7 +845,7 @@ END
 
         #~ eval 'use Test::Spellunker; 1' && Test::Spellunker::all_pod_files_spelling_ok();
         # TODO: Also spell check changelog
-        $self->git( 'add', $self->spew_readme_md );
+        $self->git( 'add', $self->spew_readme_md->relative($path) );
         my $dev_tests  = $path->child( 't', 'dev' );
         my $spelling_t = eval { require Test::Spellunker } ? $dev_tests->child('spellunker.t')->touchpath->spew_raw(<<'') : ();
 use Test::Spellunker;
@@ -813,7 +866,8 @@ done_testing;
 
     method test(%args) {
         my $verbose = $args{verbose} // 0;
-        $self->tee( $^X, 'Build.PL' ) unless -d 'blib';
+        $self->tee( $^X, 'Build.PL' ) unless -d $path->child('blib');
+        $self->tee( $^X, 'Build', 'build' );
         $self->tee( $^X, 'Build', 'test' );
     }
 
@@ -867,8 +921,8 @@ END
             return ();
         }
         {
-            my ( undef, undef, $exit ) = $self->git( 'log', '--head' );
-            if ( !$exit ) {
+            my ( undef, undef, $exit ) = $self->git( 'rev-parse', '--is-inside-work-tree' );
+            if ($exit) {
                 $self->log('Cannot release a dist not backed by a git repo');
                 return ();
             }
@@ -880,8 +934,10 @@ END
         $self->log( 'Previous version: ' . $self->version );
         $self->log( 'Git branch:       ' . ( $branch eq 'main' ? $branch : "$branch (WARNING: Not main)" ) );
         $self->log( 'Status:           ' . ( $trial            ? 'Trial' : 'Stable' ) );
+        my $changes = $path->child('Changes.md');
+        $self->spew_changes unless $changes->exists;
         $self->log('Changes head:');
-        $self->log( '    ' . ( split /\n/, $path->child('Changes.md')->slurp_utf8 )[7] // '???' );
+        $self->log( '    ' . ( ( split /\n/, $changes->slurp_utf8 )[7] // '???' ) );
         {    # https://git-scm.com/book/en/v2/Git-Basics-Tagging
             my ( $tag, $stderr, $exit ) = $self->git( 'tag', '-l', $self->version );
             if ( split /\n+/, $tag ) {    # version already tagged in repo
@@ -940,15 +996,17 @@ END
         }
         my $ver = $args{version} // $self->prompt("Initial Version [v0.0.1]") // 'v0.0.1';
         $self->version($ver);
+        $self->author( $args{author} ) if defined $args{author};
         my $desc_default = defined $config ? $config->{description} : undef;
         my $desc         = $args{description} // $self->prompt( "Short Description" . ( $desc_default ? " [$desc_default]" : "" ) ) // $desc_default;
         $self->abstract($desc)    if $desc;
         $self->description($desc) if $desc;    # Also set description
 
         # License Selection
-        my $lic_default = defined $config && $config->{license} ? $config->{license}[0] : 'artistic_2';
-        my $lic         = $args{license} // $self->prompt("License (artistic_2, perl_5, mit) [$lic_default]") // $lic_default;
-        $config->{license} = [$lic];
+        my @lic_defaults = grep { Software::LicenseUtils->guess_license_from_meta_key( $_, 2 ) } @{ $config->{license} // [] };
+        @lic_defaults = ('artistic_2') unless @lic_defaults;
+        my $lic = $args{license} // $self->prompt("License (artistic_2, perl_5, mit) [$lic_defaults[0]]") // \@lic_defaults;
+        $config->{license} = ref $lic eq 'ARRAY' ? $lic : [$lic];
 
         # Builder Selection
         my $cb_default     = defined $config && defined $config->{x_custom_builder} ? ( $config->{x_custom_builder} ? 'y' : 'n' ) : 'n';
@@ -959,17 +1017,17 @@ END
         $config->{prereqs}{configure}{requires} //= $config->{x_custom_builder} ?
             {
             'CPAN::Meta'             => 0,
-            Exporter                 => 5.57,
-            'ExtUtils::Helpers'      => 0.028,
+            'ExtUtils::Config'       => 0.003,
+            'ExtUtils::Helpers'      => 0.020,
             'ExtUtils::Install'      => 0,
             'ExtUtils::InstallPaths' => 0.002,
             'File::Basename'         => 0,
-            'File::Find'             => 0,
             'File::Path'             => 0,
             'File::Spec::Functions'  => 0,
             'Getopt::Long'           => 2.36,
             'JSON::PP'               => 2,
             'Path::Tiny'             => 0,
+            'Pod::Man'               => 0,
             perl                     => 'v5.40.0'
             } :
             { 'Module::Build::Tiny' => 0.034, perl => 'v5.40.0' };
@@ -1034,6 +1092,7 @@ END
         $self->spew_build_pl;
         $self->spew_compile_t;
         $self->spew_tidyall_rc;
+        $self->spew_clang_format;
 
         # Trigger Plugin Init
         $self->trigger('after_init');
@@ -1046,12 +1105,20 @@ END
 
     method run( $exe, @args ) {
         $self->log( join ' ', '$', $exe, @args );
+        my $cwd = Path::Tiny::cwd();
+        chdir $path->canonpath or die "chdir $path: $!";
         my ( $stdout, $stderr, $exit ) = Capture::Tiny::capture { system $exe, @args; };
+        chdir $cwd->canonpath or die "chdir $cwd: $!";
+        return ( $stdout, $stderr, $exit );
     }
 
     method tee( $exe, @args ) {
         $self->log( join ' ', '$', $exe, @args );
+        my $cwd = Path::Tiny::cwd();
+        chdir $path->canonpath or die "chdir $path: $!";
         my ( $stdout, $stderr, $exit ) = Capture::Tiny::tee { system $exe, @args; };
+        chdir $cwd->canonpath or die "chdir $cwd: $!";
+        return ( $stdout, $stderr, $exit );
     }
 
     method git(@args) {
@@ -1075,16 +1142,21 @@ END
     }
 
     method contributors () {
-        my ( undef, undef, $commits ) = $self->git( 'log', '--head' );
-        !$commits or return ();
-        my ( $stdout, $stderr, $exit ) = $self->git( 'shortlog', '-se' );
-        !$exit or return ();
+        my ( undef, undef, $commits ) = $self->git( 'rev-parse', '--is-inside-work-tree' );
+        return () if $commits;
+        my ( $stdout, undef, $exit ) = $self->git( 'shortlog', '-se', 'HEAD' );
+        return () if $exit;
         my %uniq;
-        my @authors = map {m[^.+ <(.+?)>$]} @{ $self->author };
+        my @authors = map {
+            my ( $name, $email ) = m[^\s*(.*?)(?:\s*<([^<>]+)>)?\s*$];
+            [ $name // '', $email // '' ];
+        } @{ $self->author };
         for my $pal ( split /\n/, $stdout ) {
             $pal =~ s[^\s+\d+\s+][];
-            my ($email) = $pal =~ m[^.+ <(.+?)>$];
-            $uniq{$email} //= $pal unless grep { $email eq $_ } @authors;
+            my ( $name, $email ) = $pal =~ m[^(.+?)\s+<([^<>]+)>$];
+            next unless defined $email;
+            next if grep { ( length $_->[0] && lc $_->[0] eq lc $name ) || ( length $_->[1] && lc $_->[1] eq lc $email ) } @authors;
+            $uniq{$email} //= $pal;
         }
         sort values(%uniq);
     }
@@ -1099,12 +1171,11 @@ END
         return unless defined $config->{hooks} && defined $config->{hooks}{$phase};
         $self->log("Running hook: $phase");
         my $cmd = $config->{hooks}{$phase};
-        if ( ref $cmd eq 'ARRAY' ) {
-            system( @$cmd, @args ) == 0 or die "Hook $phase failed\n";
-        }
-        else {
-            system( $cmd, @args ) == 0 or die "Hook $phase failed\n";
-        }
+        my $cwd = Path::Tiny::cwd();
+        chdir $path->canonpath or die "chdir $path: $!";
+        my $ok = ref $cmd eq 'ARRAY' ? ( system( @$cmd, @args ) == 0 ) : ( system( $cmd, @args ) == 0 );
+        chdir $cwd->canonpath or die "chdir $cwd: $!";
+        die "Hook $phase failed\n" unless $ok;
     }
 
     method load_plugins() {

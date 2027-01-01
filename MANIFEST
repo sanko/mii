@@ -16,3 +16,5 @@ lib/App/pod2htmd.tmp
 script/mii.pl
 t/00_compile.t
 t/01_private.t
+t/02_contributors.t
+t/03_license.t

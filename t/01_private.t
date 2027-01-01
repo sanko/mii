@@ -3,6 +3,7 @@ use Test2::V0;
 use Capture::Tiny qw[capture];
 use Path::Tiny    qw[path tempdir];
 use JSON::PP;
+use blib;
 
 # Setup environment
 my $cwd    = path('.')->realpath;
@@ -59,5 +60,14 @@ subtest 'x_no_upload' => sub {
     }
     my ( $stdout, $stderr, $exit ) = run_mii $dir, 'release';
     like $stdout, qr/Blocking release of private distribution/, 'Blocked release with x_no_upload';
+};
+subtest 'no git repo' => sub {
+    my $dir = tempdir();
+    $dir->child('lib')->mkpath;
+    $dir->child('lib/Foo.pm')->spew("package Foo; 1;");
+    my $meta = { name => 'Foo', version => '0.01', abstract => 'test', author => ['Me'], license => ['perl_5'] };
+    $dir->child('META.json')->spew( encode_json($meta) );
+    my ( $stdout, $stderr, $exit ) = run_mii $dir, 'release';
+    like $stdout, qr/Cannot release a dist not backed by a git repo/, 'Blocked release outside git repo';
 };
 done_testing;

@@ -7,8 +7,9 @@
 # mii release
 #
 use v5.38;
+use FindBin;
 use Pod::Usage;
-use lib '../lib';
+use lib "$FindBin::Bin/../lib";
 use App::mii;
 use Path::Tiny;
 
@@ -21,7 +22,13 @@ my ( %args, @args );
 for my $arg (@ARGV) {
     if ( $arg =~ /^-/ ) {
         if ( $arg =~ /-+([^=]+)(?:=(.+))?/ ) {
-            $args{$1} = $2 ? $2 : 1;
+            my ( $key, $val ) = ( $1, $2 // 1 );
+            if ( $key eq 'license' ) {
+                push @{ $args{$key} }, $val;
+            }
+            else {
+                $args{$key} = $val;
+            }
         }
     }
     else {
@@ -44,22 +51,27 @@ my %commands = (
         #~ $package
         #~ // pod2usage( -message => 'mii: Minting a new distribution requires a package name', -verbose => 99, -sections => ['Commands/mint'] );
         $mii->init( name => $package, version => $version, %args );
+        1;
 
         #~ App::mii::Mint::Base->new( distribution => $package, author => $author, vcs => $vcs, license => \@license )->mint;
     },
     help => sub( $subcommand //= () ) {
         pod2usage( -verbose => 99, -sections => [ qw[SYNOPSIS], 'Commands/' . ( $subcommand // 'Commands' ) ], -exitval => 0 );
     },
-    test     => sub { App::mii->new()->step_test(@_) },
-    tidy     => sub {...},                                                                      # Run tidyall -a
-    dist     => sub { App::mii->new()->dist(@_); },
-    disttest => sub { App::mii->new()->disttest(@_); },
-    release  => sub { App::mii->new()->release(@_); },
+    test => sub {
+        my ( undef, undef, $exit ) = App::mii->new()->test(@_);
+        !$exit;
+    },
+    tidy     => sub {...},                              # Run tidyall -a
+    dist     => sub { App::mii->new()->dist(@_); 1 },
+    disttest => sub { App::mii->new()->disttest(@_) ? 1 : 0 },
+    release  => sub { App::mii->new()->release(@_)  ? 1 : 0 },
     version  => sub { say 'mii: ' . $App::mii::VERSION . ' - https://github.com/sanko/mii' },
 
     # testing commands
     list => sub {
         say $_ for App::mii->new()->gather_files();
+        1;
     }
 );
 my $command = shift @args;
